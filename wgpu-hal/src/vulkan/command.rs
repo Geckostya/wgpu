@@ -56,7 +56,7 @@ impl super::CommandEncoder {
         &mut self,
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
-        Ok(match self.framebuffers.entry(key) {
+        Ok(match self.device.framebuffers.lock().entry(key) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
                 let super::FramebufferKey {
@@ -74,6 +74,7 @@ impl super::CommandEncoder {
                     .attachments(attachment_views);
 
                 let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
+                #[cfg(windows)] if std::env::var_os("FBLOG").is_some() { std::eprintln!("FB {}x{} {:?}", extent.width, extent.height, attachment_views); }
                 *e.insert(raw)
             }
         })
@@ -181,10 +182,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
         let _ = unsafe {
             self.device
                 .raw
@@ -1078,6 +1075,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
+        super::count_draws(1, instance_count);
         unsafe {
             self.device.raw.cmd_draw(
                 self.active,
@@ -1102,6 +1100,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
+        super::count_draws(1, instance_count);
         unsafe {
             self.device.raw.cmd_draw_indexed(
                 self.active,
@@ -1133,6 +1132,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        super::count_draws(draw_count, 0);
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count
@@ -1169,6 +1169,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        super::count_draws(draw_count, 0);
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count

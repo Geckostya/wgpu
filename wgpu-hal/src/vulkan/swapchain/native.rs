@@ -288,11 +288,24 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
             .collect::<Vec<_>>();
 
+        let identities = images
+            .iter()
+            .map(|_| device.shared.texture_identity_factory.next())
+            .collect::<Vec<_>>();
+        for &identity in &identities {
+            device
+                .shared
+                .surface_views
+                .lock()
+                .insert(identity, Default::default());
+        }
+
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
             images,
+            identities,
             fence,
             config: config.clone(),
             acquire_semaphores,
@@ -317,6 +330,8 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    /// One identity per image, so that its views and framebuffers are reused.
+    identities: Vec<super::super::ResourceIdentity<vk::Image>>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     config: crate::SurfaceConfiguration,
@@ -390,6 +405,10 @@ impl Swapchain for NativeSwapchain {
                     .map_err(map_host_device_oom_and_lost_err)
             };
         };
+
+        for identity in self.identities.drain(..) {
+            unsafe { device.shared.forget_surface_image(identity) };
+        }
 
         if let Some(fence) = self.fence {
             unsafe { device.shared.raw.destroy_fence(fence, None) }
@@ -525,7 +544,7 @@ impl Swapchain for NativeSwapchain {
             return Err(crate::SurfaceError::Outdated);
         }
 
-        let identity = self.device.texture_identity_factory.next();
+        let identity = self.identities[index as usize];
 
         let texture = crate::vulkan::SurfaceTexture {
             index,

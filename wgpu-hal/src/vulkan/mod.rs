@@ -518,6 +518,13 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    /// Framebuffers live as long as their image views, not one frame.
+    /// Adreno allocates GPU memory on every `vkCreateFramebuffer`.
+    framebuffers: Mutex<FastHashMap<FramebufferKey, vk::Framebuffer>>,
+    /// Views of swapchain images, kept until the swapchain is released.
+    /// The entry of an image exists from the creation of its swapchain.
+    surface_views:
+        Mutex<FastHashMap<ResourceIdentity<vk::Image>, Vec<(SurfaceViewKey, IdentifiedTextureView)>>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -536,8 +543,67 @@ struct DeviceShared {
     drop_guard: Option<crate::DropGuard>,
 }
 
+/// Draw calls and drawn instances since the start.
+pub static DRAWS: [core::sync::atomic::AtomicU64; 2] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+fn count_draws(calls: u32, instances: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    DRAWS[0].fetch_add(calls as u64, Relaxed);
+    DRAWS[1].fetch_add(instances as u64, Relaxed);
+}
+
+#[derive(Clone, PartialEq)]
+struct SurfaceViewKey {
+    format: vk::Format,
+    dimension: wgt::TextureViewDimension,
+    range: wgt::ImageSubresourceRange,
+    usage: wgt::TextureUses,
+}
+
+impl DeviceShared {
+    /// Destroys every cached framebuffer that uses the view.
+    ///
+    /// # Safety
+    ///
+    /// The GPU must be done with the view.
+    unsafe fn forget_view(&self, identity: ResourceIdentity<vk::ImageView>) {
+        self.framebuffers.lock().retain(|key, &mut raw| {
+            let keep = !key.attachment_identities.contains(&identity);
+            if !keep {
+                unsafe { self.raw.destroy_framebuffer(raw, None) };
+            }
+            keep
+        });
+    }
+
+    /// Destroys the kept views of a swapchain image.
+    ///
+    /// # Safety
+    ///
+    /// The GPU must be done with the image.
+    unsafe fn forget_surface_image(&self, identity: ResourceIdentity<vk::Image>) {
+        let views = self.surface_views.lock().remove(&identity);
+        for (_, view) in views.into_iter().flatten() {
+            unsafe {
+                self.forget_view(view.identity);
+                self.raw.destroy_image_view(view.raw, None);
+            }
+        }
+    }
+}
+
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        for (_, raw) in self.framebuffers.lock().drain() {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+        for (_, views) in self.surface_views.lock().drain() {
+            for (_, view) in views {
+                unsafe { self.raw.destroy_image_view(view.raw, None) };
+            }
+        }
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -856,6 +922,8 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    /// The view belongs to `DeviceShared::surface_views`.
+    kept: bool,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -1080,7 +1148,6 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1107,12 +1174,11 @@ impl Drop for CommandEncoder {
             self.device.raw.destroy_command_pool(self.raw, None);
         }
 
-        for (_, fb) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(fb, None) };
-        }
-
         for (_, view) in self.temp_texture_views.drain() {
-            unsafe { self.device.raw.destroy_image_view(view.raw, None) };
+            unsafe {
+                self.device.forget_view(view.identity);
+                self.device.raw.destroy_image_view(view.raw, None);
+            }
         }
 
         self.counters.command_encoders.sub(1);

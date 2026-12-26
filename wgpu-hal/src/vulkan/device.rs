@@ -1278,6 +1278,34 @@ impl crate::Device for super::Device {
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
+        let surface_key = super::SurfaceViewKey {
+            format: raw_format,
+            dimension: desc.dimension,
+            range: desc.range,
+            usage: desc.usage,
+        };
+        let known = self
+            .shared
+            .surface_views
+            .lock()
+            .get(&texture.identity)
+            .map(|views| views.iter().find(|v| v.0 == surface_key).map(|v| v.1));
+        if let Some(Some(view)) = known {
+            self.counters.texture_views.add(1);
+            return Ok(super::TextureView {
+                raw_texture: texture.raw,
+                raw: view.raw,
+                _layers: layers,
+                format: desc.format,
+                raw_format,
+                base_mip_level: desc.range.base_mip_level,
+                dimension: desc.dimension,
+                texture_identity: texture.identity,
+                view_identity: view.identity,
+                kept: true,
+            });
+        }
+
         let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
             .map_err(super::map_host_device_oom_and_ioca_err)?;
 
@@ -1286,6 +1314,13 @@ impl crate::Device for super::Device {
         }
 
         let identity = self.shared.texture_view_identity_factory.next();
+        let mut kept = false;
+        if known.is_some() {
+            if let Some(views) = self.shared.surface_views.lock().get_mut(&texture.identity) {
+                views.push((surface_key, super::IdentifiedTextureView { raw, identity }));
+                kept = true;
+            }
+        }
 
         self.counters.texture_views.add(1);
 
@@ -1299,10 +1334,16 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            kept,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
+        if !view.kept {
+            unsafe {
+                self.shared.forget_view(view.view_identity);
+                self.shared.raw.destroy_image_view(view.raw, None);
+            }
+        }
 
         self.counters.texture_views.sub(1);
     }
@@ -1396,7 +1437,6 @@ impl crate::Device for super::Device {
             discarded: Vec::new(),
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
-            framebuffers: Default::default(),
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,
